@@ -10,6 +10,7 @@ const entitiesHelper = require(MODULES_BASE_PATH + '/entities/helper')
 const csv = require('csvtojson')
 const FileStream = require(PROJECT_ROOT_DIRECTORY + '/generics/file-stream')
 const entitiesQueries = require(DB_QUERY_BASE_PATH + '/entities')
+const projectService = require(GENERICS_FILES_PATH + '/services/project')
 
 /**
  * entities
@@ -665,15 +666,17 @@ module.exports = class Entities extends Abstract {
 					[]
 
 				// Determine entity type based on roles in organizations array
-				// Priority: first check for org_admin role, then check for user role
+				// Priority: org_admin, then tenant_admin, then user role
 				let entityType = null
 				if (organizations.length > 0 && organizations[0].roles && Array.isArray(organizations[0].roles)) {
 					const roles = organizations[0].roles
 					const roleTitles = roles.map((role) => role.title || role.label)
 
-					// Check for org_admin role first (higher priority)
+					// Priority: org_admin (coach) > tenant_admin (supervisor) > user (participant)
 					if (roleTitles.includes(CONSTANTS.common.ORG_ADMIN)) {
 						entityType = 'linkageChampion'
+					} else if (roleTitles.includes(CONSTANTS.common.TENANT_ADMIN)) {
+						entityType = 'supervisor'
 					} else if (roleTitles.includes(CONSTANTS.common.USER_ROLE)) {
 						// Check for user role
 						entityType = 'participant'
@@ -744,6 +747,13 @@ module.exports = class Entities extends Abstract {
 				)
 
 				if (existingEntity) {
+					// Entity already exists: make sure project-service has it linked on the user (idempotent)
+					await projectService.linkEntityToUser({
+						userId: externalId,
+						tenantId,
+						entityId: existingEntity._id,
+						entityType: existingEntity.entityType,
+					})
 					// Entity already exists, return existing entity
 					return resolve({
 						message: CONSTANTS.apiResponses.ENTITY_ALREADY_EXISTS,
@@ -764,6 +774,17 @@ module.exports = class Entities extends Abstract {
 
 				// Call 'entitiesHelper.add' to perform the entity addition operation
 				let result = await entitiesHelper.add(queryParams, entityBody, userDetails)
+
+				// Link the new entity to the user's userExtension in project-service (best effort)
+				const createdEntity = Array.isArray(result) ? result[0] : result
+				if (createdEntity && createdEntity._id) {
+					await projectService.linkEntityToUser({
+						userId: externalId,
+						tenantId,
+						entityId: createdEntity._id,
+						entityType,
+					})
+				}
 
 				return resolve({
 					message: CONSTANTS.apiResponses.ENTITY_ADDED,
