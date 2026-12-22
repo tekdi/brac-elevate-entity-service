@@ -65,6 +65,11 @@ let enviromentVariables = {
 		optional: true,
 		default: '/user',
 	},
+	PROJECT_SERVICE_BASE_URL: {
+		message: "Project service base url (used to link a user's entity into project-service)",
+		optional: true,
+		default: 'http://localhost:5003/project',
+	},
 	KAFKA_GROUP_ID: {
 		message: 'Required  kafka group id',
 		optional: true,
