@@ -12,6 +12,82 @@ const FileStream = require(PROJECT_ROOT_DIRECTORY + '/generics/file-stream')
 const entitiesQueries = require(DB_QUERY_BASE_PATH + '/entities')
 const projectService = require(GENERICS_FILES_PATH + '/services/project')
 
+const EVENT_ONLY_KEYS = [
+	'entity',
+	'eventType',
+	'entityId',
+	'created_by',
+	'updated_by',
+	'tenant_code',
+	'deleted',
+	'oldValues',
+	'newValues',
+]
+
+// Reduce a value from the user event to what userExtension.metaInformation stores:
+// entity-like objects ({ id | _id | externalId }) become their id, empty objects/arrays are dropped.
+function toProfileValue(value) {
+	if (value === null || value === undefined || value === '') return undefined
+	if (Array.isArray(value)) {
+		const items = value.map(toProfileValue).filter((v) => v !== undefined)
+		return items.length ? items : undefined
+	}
+	if (typeof value === 'object') {
+		const id = value.id ?? value._id ?? value.value
+		return id !== undefined && id !== null && id !== '' ? String(id) : undefined
+	}
+	return value
+}
+
+// user-service role id -> title, used when the event carries role ids instead of organizations[].roles
+// (user update events). Override with ROLES_MAP as JSON, e.g. {"214":"org_admin"}.
+const DEFAULT_ROLES_MAP = {
+	212: 'admin',
+	214: 'org_admin',
+	215: 'user',
+	216: 'tenant_admin',
+	217: 'mentor',
+	218: 'report_manager',
+}
+function getRoleTitleById() {
+	try {
+		return process.env.ROLES_MAP ? JSON.parse(process.env.ROLES_MAP) : DEFAULT_ROLES_MAP
+	} catch (e) {
+		console.error('[entities] ROLES_MAP is not valid JSON, using default:', e.message)
+		return DEFAULT_ROLES_MAP
+	}
+}
+
+// Role titles of the user from any event shape: organizations[].roles (create) or roles ids (update)
+function getEventRoleTitles(eventData, organizations) {
+	if (organizations.length > 0 && Array.isArray(organizations[0].roles)) {
+		return organizations[0].roles.map((role) => role.title)
+	}
+	const roles = eventData.roles || eventData.newValues?.roles || eventData.oldValues?.roles || []
+	const byId = getRoleTitleById()
+	return (Array.isArray(roles) ? roles : []).map((r) => (typeof r === 'object' && r ? r.title : byId[String(r)] || r))
+}
+
+/**
+ * Whole user profile from the user event (create, or update which carries newValues), in the
+ * flat shape project-service's userExtensionHelper.syncProfile / buildMetaInformation expects.
+ * `organizations` is kept: buildMetaInformation derives roles and organizationCode from it.
+ */
+function buildUserProfile(eventData, roleTitles = []) {
+	const merged = { ...(eventData.oldValues || {}), ...(eventData.newValues || {}), ...eventData }
+	const profile = {}
+	Object.keys(merged).forEach((key) => {
+		if (EVENT_ONLY_KEYS.includes(key) || key === 'organizations' || key === 'roles') return
+		const value = toProfileValue(merged[key])
+		if (value !== undefined) profile[key] = value
+	})
+	if (profile.id === undefined && merged.entityId !== undefined) profile.id = String(merged.entityId)
+	if (Array.isArray(merged.organizations)) profile.organizations = merged.organizations
+	// roles always as titles (buildMetaInformation keeps strings as they are)
+	if (roleTitles.length) profile.roles = Array.from(new Set(roleTitles.filter(Boolean)))
+	return profile
+}
+
 /**
  * entities
  * @class
@@ -706,17 +782,14 @@ module.exports = class Entities extends Abstract {
 				// Determine entity type based on roles in organizations array
 				// Priority: org_admin, then tenant_admin, then user role
 				let entityType = null
-				if (organizations.length > 0 && organizations[0].roles && Array.isArray(organizations[0].roles)) {
-					const roles = organizations[0].roles
-					const roleTitles = roles.map((role) => role.title || role.label)
-
+				const roleTitles = getEventRoleTitles(eventData, organizations)
+				if (roleTitles.length > 0) {
 					// Priority: org_admin (coach) > tenant_admin (supervisor) > user (participant)
 					if (roleTitles.includes(CONSTANTS.common.ORG_ADMIN)) {
 						entityType = 'linkageChampion'
 					} else if (roleTitles.includes(CONSTANTS.common.TENANT_ADMIN)) {
 						entityType = 'supervisor'
 					} else if (roleTitles.includes(CONSTANTS.common.USER_ROLE)) {
-						// Check for user role
 						entityType = 'participant'
 					}
 				}
@@ -747,7 +820,7 @@ module.exports = class Entities extends Abstract {
 					eventData.oldValues?.tenant_code ||
 					eventData.newValues?.tenant_code ||
 					null
-				const orgId = organizations.length > 0 ? organizations[0].id : null
+				let orgId = organizations.length > 0 ? organizations[0].id : null
 				const userId =
 					eventData.created_by ||
 					eventData.id ||
@@ -755,6 +828,21 @@ module.exports = class Entities extends Abstract {
 					eventData.oldValues?.id ||
 					eventData.newValues?.id ||
 					null
+
+				// Check if entity with same externalId already exists
+				const existingEntity = tenantId
+					? await entitiesQueries.findOne(
+							{
+								'metaInformation.externalId': externalId,
+								entityType: entityType,
+								tenantId: tenantId,
+							},
+							{ _id: 1, metaInformation: 1, entityType: 1, orgId: 1 }
+					  )
+					: null
+
+				// Update events carry no organizations: fall back to the org stored on the entity
+				if (!orgId && existingEntity && existingEntity.orgId) orgId = existingEntity.orgId
 
 				if (!tenantId || !orgId) {
 					return reject({
@@ -774,23 +862,19 @@ module.exports = class Entities extends Abstract {
 					},
 				}
 
-				// Check if entity with same externalId already exists
-				const existingEntity = await entitiesQueries.findOne(
-					{
-						'metaInformation.externalId': externalId,
-						entityType: entityType,
-						tenantId: tenantId,
-					},
-					{ _id: 1, metaInformation: 1, entityType: 1 }
-				)
-
 				if (existingEntity) {
 					// Entity already exists: make sure project-service has it linked on the user (idempotent)
 					await projectService.linkEntityToUser({
-						userId: externalId,
+						userId: String(externalId),
 						tenantId,
-						entityId: existingEntity._id,
+						entityId: String(existingEntity._id),
 						entityType: existingEntity.entityType,
+						profile: buildUserProfile(eventData, roleTitles),
+						userInformation: {
+							userId: userDetails.userInformation.userId,
+							orgId: String(orgId),
+							organizationCode: organizations[0]?.code,
+						},
 					})
 					// Entity already exists, return existing entity
 					return resolve({
@@ -817,10 +901,16 @@ module.exports = class Entities extends Abstract {
 				const createdEntity = Array.isArray(result) ? result[0] : result
 				if (createdEntity && createdEntity._id) {
 					await projectService.linkEntityToUser({
-						userId: externalId,
+						userId: String(externalId),
 						tenantId,
-						entityId: createdEntity._id,
+						entityId: String(createdEntity._id),
 						entityType,
+						profile: buildUserProfile(eventData, roleTitles),
+						userInformation: {
+							userId: userDetails.userInformation.userId,
+							orgId: String(orgId),
+							organizationCode: organizations[0]?.code,
+						},
 					})
 				}
 

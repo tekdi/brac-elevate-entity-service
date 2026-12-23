@@ -11,11 +11,14 @@ const request = require('request')
  * @param {String} params.tenantId
  * @param {String} params.entityId - entity _id
  * @param {String} params.entityType - e.g. participant / linkageChampion
+ * @param {Object} params.profile - whole user profile (becomes userExtension.metaInformation)
+ * @param {Object} params.userInformation - { userId (actor), orgId, organizationCode }
  * @returns {Promise<Boolean>} true when project-service accepted the link
  */
-const linkEntityToUser = function ({ userId, tenantId, entityId, entityType }) {
+const linkEntityToUser = function (userDetails) {
 	return new Promise((resolve) => {
 		try {
+			const { userId, tenantId, entityId } = userDetails || {}
 			if (!process.env.PROJECT_SERVICE_BASE_URL || !userId || !tenantId || !entityId) return resolve(false)
 			const url = process.env.PROJECT_SERVICE_BASE_URL + CONSTANTS.endpoints.PROJECT_LINK_ENTITY
 			const options = {
@@ -23,7 +26,7 @@ const linkEntityToUser = function ({ userId, tenantId, entityId, entityType }) {
 					'content-type': 'application/json',
 					'internal-access-token': process.env.INTERNAL_ACCESS_TOKEN,
 				},
-				json: { userId: String(userId), tenantId, entityId: String(entityId), entityType },
+				json: userDetails,
 				timeout: 10000,
 			}
 			request.post(url, options, (err, res) => {
